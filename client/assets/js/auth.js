@@ -2,23 +2,6 @@
  * Authentication Management Module
  */
 const Auth = {
-  supabaseClient: null,
-
-  async init() {
-    try {
-      const res = await API.getConfig();
-      if (res && res.data && res.data.SUPABASE_URL) {
-        CONFIG.SUPABASE_URL = res.data.SUPABASE_URL;
-        CONFIG.SUPABASE_ANON_KEY = res.data.SUPABASE_ANON_KEY;
-        if (window.supabase && CONFIG.SUPABASE_URL && !CONFIG.SUPABASE_URL.includes('demo-solar')) {
-          this.supabaseClient = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
-        }
-      }
-    } catch (e) {
-      console.warn('Config fetch failed, running standard auth.');
-    }
-  },
-
   async signIn(email, password) {
     if (!email || !email.includes('@')) {
       throw new Error('Please enter a valid email address.');
@@ -71,6 +54,9 @@ const Auth = {
   async checkSession() {
     const token = appState.getState().token;
     if (!token) return false;
+    // Already confirmed in this visit: don't make every screen change wait for the server.
+    // A rejected or expired login is still caught by every API request (see API.request).
+    if (appState.getState().user) return true;
 
     try {
       const res = await API.getMe();

@@ -8,7 +8,8 @@ const {
   safeDbQuery,
   HttpError,
   assertWritableDb,
-  unwrapWriteResult
+  unwrapWriteResult,
+  dbReadError
 } = require('../config/supabase');
 const { calculateEntryMetrics } = require('../utils/calculations');
 
@@ -128,22 +129,13 @@ async function syncDependentNextChronologicalEntry(userId, entryDate, closingImp
     }
   }
 
-  // 4. Persist to local in-memory store and file
-  const localIdx = inMemoryStore.entries.findIndex(e => e.id === nextId);
-  if (localIdx >= 0) {
-    inMemoryStore.entries[localIdx] = {
-      ...inMemoryStore.entries[localIdx],
-      ...nextUpdate
-    };
-  } else {
-    inMemoryStore.entries.push({
-      ...nextEntry,
-      ...nextUpdate
-    });
-  }
-  saveLocalStore();
+  if (!isDemo) return { ...nextEntry, ...nextUpdate };
 
-  return inMemoryStore.entries.find(e => e.id === nextId) || nextEntry;
+  // 4. Demo mode: the local store is the database
+  const localIdx = inMemoryStore.entries.findIndex(e => e.id === nextId);
+  inMemoryStore.entries[localIdx] = { ...inMemoryStore.entries[localIdx], ...nextUpdate };
+  saveLocalStore();
+  return inMemoryStore.entries[localIdx];
 }
 
 /**
@@ -251,7 +243,6 @@ async function createEntry(userId, data) {
     }
 
     savedEntry = unwrapWriteResult(res, 'Failed to save entry');
-    saveEntryLocally(userId, savedEntry);
   }
 
   // Update dependent next chronological entry
@@ -335,11 +326,11 @@ async function getEntries(userId, query = {}) {
     };
   };
 
-  if (!isSupabaseAvailable()) {
+  if (isDemo) {
     return getInMemory();
   }
 
-  try {
+  {
     const pageNum = parseInt(page, 10);
     const limitNum = parseInt(limit, 10);
     const from = (pageNum - 1) * limitNum;
@@ -361,24 +352,15 @@ async function getEntries(userId, query = {}) {
 
     const res = await safeDbQuery(dbQueryFn);
 
+    // Never fall back to an old or empty copy: the app shows an error with a retry instead
     if (res.isOffline) {
-      return getInMemory();
+      throw dbReadError();
     }
     if (res.error) {
-      throw new HttpError(400, `Failed to load entries: ${res.error.message}`);
+      throw new HttpError(500, `Failed to load entries: ${res.error.message}`);
     }
 
     const { data: entries, count } = res;
-
-    // Cache to local store
-    if (entries && entries.length > 0) {
-      entries.forEach(e => {
-        const idx = inMemoryStore.entries.findIndex(x => x.id === e.id);
-        if (idx >= 0) inMemoryStore.entries[idx] = e;
-        else inMemoryStore.entries.push(e);
-      });
-      saveLocalStore();
-    }
 
     const formattedEntries = (entries || []).map(e => {
       if (parseFloat(e.buying_rate) > parseFloat(e.selling_rate) && parseFloat(e.selling_rate) > 0) {
@@ -402,23 +384,19 @@ async function getEntries(userId, query = {}) {
         totalPages: Math.ceil((count || formattedEntries.length) / limitNum) || 1
       }
     };
-  } catch (err) {
-    if (err instanceof HttpError) throw err;
-    reportSupabaseError(err);
-    return getInMemory();
   }
 }
 
 /**
  * Latest entry strictly before `beforeDate` (optionally excluding one id).
- * Uses Supabase when configured; the local store in demo mode or if Supabase is unreachable.
+ * Uses Supabase when configured; the local store in demo mode.
  */
 async function findPreviousEntry(userId, beforeDate, excludeId = null) {
   const fromLocal = () => inMemoryStore.entries
     .filter(e => e.user_id === userId && e.entry_date < beforeDate && e.id !== excludeId)
     .sort((a, b) => b.entry_date.localeCompare(a.entry_date))[0] || null;
 
-  if (isDemo || !isSupabaseAvailable()) return fromLocal();
+  if (isDemo) return fromLocal();
 
   const res = await safeDbQuery(async () => {
     let q = dbClient
@@ -429,7 +407,7 @@ async function findPreviousEntry(userId, beforeDate, excludeId = null) {
     if (excludeId) q = q.neq('id', excludeId);
     return q.order('entry_date', { ascending: false }).limit(1).maybeSingle();
   });
-  if (res.isOffline) return fromLocal();
+  if (res.isOffline) throw dbReadError();
   if (res.error) throw new HttpError(500, `Failed to load previous entry: ${res.error.message}`);
   return res.data || null;
 }
@@ -447,7 +425,7 @@ async function relinkAfter(userId, prevEntry) {
 
 async function fetchOwnEntry(userId, id) {
   const fromLocal = () => inMemoryStore.entries.find(e => e.user_id === userId && e.id === id) || null;
-  if (isDemo || !isSupabaseAvailable()) return fromLocal();
+  if (isDemo) return fromLocal();
 
   const res = await safeDbQuery(async () => {
     return dbClient
@@ -457,7 +435,7 @@ async function fetchOwnEntry(userId, id) {
       .eq('id', id)
       .maybeSingle();
   });
-  if (res.isOffline) return fromLocal();
+  if (res.isOffline) throw dbReadError();
   if (res.error) throw new HttpError(500, `Failed to load entry: ${res.error.message}`);
   return res.data || null;
 }
@@ -537,11 +515,6 @@ async function updateEntry(userId, id, data) {
       throw new HttpError(409, `Another entry already exists for ${newDate}. Edit that entry instead.`);
     }
     updatedRecord = unwrapWriteResult(res, 'Failed to update entry');
-
-    const idx = inMemoryStore.entries.findIndex(e => e.user_id === userId && e.id === id);
-    if (idx !== -1) inMemoryStore.entries[idx] = updatedRecord;
-    else inMemoryStore.entries.push(updatedRecord);
-    saveLocalStore();
   }
 
   // 3. Immediately propagate Closing Import & Export meters to the NEXT chronological meter entry
@@ -585,9 +558,6 @@ async function deleteEntry(userId, id) {
     const deletedRows = unwrapWriteResult(res, 'Failed to delete entry');
     if (!deletedRows || deletedRows.length === 0) throw new HttpError(404, 'Entry not found');
     deletedDate = deletedRows[0].entry_date;
-
-    inMemoryStore.entries = inMemoryStore.entries.filter(e => !(e.user_id === userId && e.id === id));
-    saveLocalStore();
   }
 
   // Re-link previous entry to the next entry upon deletion
@@ -611,6 +581,7 @@ async function bulkDeleteEntries(userId, ids) {
         .in('id', ids);
     });
     unwrapWriteResult(res, 'Failed to delete entries');
+    return true;
   }
 
   inMemoryStore.entries = inMemoryStore.entries.filter(

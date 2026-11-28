@@ -18,11 +18,13 @@ async function authenticateUser(req, res, next) {
   }
 
   try {
-    const { data, error } = await supabase.auth.getUser(token);
-    const user = data && data.user;
+    // Verifies the token's signature locally with the project's public key (cached), instead of
+    // asking Supabase on every request: that round trip made every screen wait ~0.4s longer.
+    const { data, error } = await supabase.auth.getClaims(token);
+    const claims = data && data.claims;
 
-    if (user && !error) {
-      req.user = { id: user.id, email: user.email };
+    if (claims && !error && claims.sub && claims.role === 'authenticated') {
+      req.user = { id: claims.sub, email: claims.email };
       return next();
     }
 

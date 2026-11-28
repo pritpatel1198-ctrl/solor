@@ -16,10 +16,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
-  <script src="https://unpkg.com/lucide@1.74.0"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+  <!-- Icons only; Chart.js and the PDF tool are downloaded when first needed (see loadScript) -->
+  <script defer src="https://unpkg.com/lucide@1.74.0"></script>
 
   <!-- Tailwind build (npm run build:css) -->
   <link rel="stylesheet" href="assets/css/app.css">
@@ -117,7 +115,6 @@
 
       Toast.init();
       Modal.init();
-      Auth.init();
 
       // Globally disable mouse wheel scroll changing number input values
       document.addEventListener('wheel', () => {
@@ -177,13 +174,34 @@
         }
       });
 
-      // Settings need a session; after sign-in they are loaded by Auth.loadSettings()
+      // Settings need a session; after sign-in they are loaded by Auth.loadSettings().
+      // Both start-up requests run side by side instead of one after the other.
       if (appState.getState().token) {
-        await Auth.loadSettings();
+        await Promise.all([Auth.loadSettings(), Auth.checkSession()]);
       }
 
       Router.init();
       Router.handleLocation();
+
+      // Coming back to the app after a while (phone unlocked, tab switched back, page restored
+      // from the back/forward cache): reload the screen so readings added meanwhile, e.g. from
+      // the phone app, show up. Screens with a form are left alone so typing is never lost.
+      let hiddenAt = 0;
+      const refreshIfStale = (minAwayMs) => {
+        const view = appState.getState().currentView;
+        const away = hiddenAt ? Date.now() - hiddenAt : Infinity;
+        const busy = ['auth', 'entry', 'settings'].includes(view) ||
+          (Modal.backdrop && Modal.backdrop.classList.contains('active')) ||
+          document.body.hasAttribute('data-typing');
+        if (away >= minAwayMs && !busy && appState.getState().token) Router.handleLocation();
+      };
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') hiddenAt = Date.now();
+        else refreshIfStale(30000);
+      });
+      window.addEventListener('pageshow', (e) => {
+        if (e.persisted) refreshIfStale(0);
+      });
     });
   </script>
 </body>

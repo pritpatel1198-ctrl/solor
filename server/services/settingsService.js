@@ -1,13 +1,14 @@
 const {
   dbClient,
   inMemoryStore,
-  isSupabaseAvailable,
-  reportSupabaseError,
   safeDbQuery,
   saveLocalStore,
   isDemo,
   assertWritableDb,
-  unwrapWriteResult
+  unwrapWriteResult,
+  fetchAllRows,
+  dbReadError,
+  HttpError
 } = require('../config/supabase');
 const { calculateEntryMetrics } = require('../utils/calculations');
 
@@ -28,57 +29,40 @@ async function getSettings(userId) {
     return inMemoryStore.settings[userId];
   };
 
-  if (!isSupabaseAvailable()) {
+  if (isDemo) {
     return getLocalSettings();
   }
 
-  try {
-    const res = await safeDbQuery(async () => {
-      return dbClient
-        .from('user_settings')
-        .select('*')
-        .eq('user_id', userId)
-        .single();
-    });
+  // Wrong rates would silently change every amount, so a failed load is an error, not defaults
+  const res = await safeDbQuery(async () => {
+    return dbClient
+      .from('user_settings')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle();
+  });
+  if (res.isOffline) throw dbReadError();
+  if (res.error) throw new HttpError(500, `Failed to load settings: ${res.error.message}`);
+  if (res.data) return res.data;
 
-    if (res.isOffline || res.error) {
-      if (res.error?.code === 'PGRST116') {
-        const defaultSettings = {
-          user_id: userId,
-          default_buying_rate: 2.25,
-          default_selling_rate: 2.25,
-          currency: '₹',
-          theme: 'light'
-        };
-
-        const createRes = await safeDbQuery(async () => {
-          return dbClient
-            .from('user_settings')
-            .insert([defaultSettings])
-            .select()
-            .single();
-        });
-
-        if (createRes.data) {
-          inMemoryStore.settings[userId] = createRes.data;
-          saveLocalStore();
-          return createRes.data;
-        }
-      }
-      return getLocalSettings();
-    }
-
-    if (res.data) {
-      inMemoryStore.settings[userId] = res.data;
-      saveLocalStore();
-      return res.data;
-    }
-
-    return getLocalSettings();
-  } catch (err) {
-    reportSupabaseError(err);
-    return getLocalSettings();
-  }
+  // First use: create the default settings row
+  const defaultSettings = {
+    user_id: userId,
+    default_buying_rate: 2.25,
+    default_selling_rate: 2.25,
+    currency: '₹',
+    theme: 'light'
+  };
+  const createRes = await safeDbQuery(async () => {
+    return dbClient
+      .from('user_settings')
+      .upsert(defaultSettings, { onConflict: 'user_id', ignoreDuplicates: true })
+      .select()
+      .maybeSingle();
+  });
+  if (createRes.isOffline) throw dbReadError();
+  if (createRes.error) throw new HttpError(500, `Failed to create settings: ${createRes.error.message}`);
+  return createRes.data || { ...defaultSettings };
 }
 
 async function updateSettings(userId, data) {
@@ -103,10 +87,7 @@ async function updateSettings(userId, data) {
         .select()
         .single();
     });
-    const saved = unwrapWriteResult(res, 'Failed to save settings');
-    inMemoryStore.settings[userId] = saved;
-    saveLocalStore();
-    return saved;
+    return unwrapWriteResult(res, 'Failed to save settings');
   }
 
   inMemoryStore.settings[userId] = {
@@ -121,28 +102,17 @@ async function updateSettings(userId, data) {
 async function exportUserData(userId) {
   const settings = await getSettings(userId);
 
-  let entries = [];
-  if (!isSupabaseAvailable()) {
-    entries = inMemoryStore.entries.filter(e => e.user_id === userId);
-  } else {
-    try {
-      const res = await safeDbQuery(async () => {
-        return dbClient
-          .from('daily_entries')
-          .select('*')
-          .eq('user_id', userId)
-          .order('entry_date', { ascending: false });
-      });
-
-      if (res.data) {
-        entries = res.data;
-      } else {
-        entries = inMemoryStore.entries.filter(e => e.user_id === userId);
-      }
-    } catch {
-      entries = inMemoryStore.entries.filter(e => e.user_id === userId);
-    }
-  }
+  // A backup must never be silently empty or cut off at 1000 rows
+  const entries = isDemo
+    ? inMemoryStore.entries.filter(e => e.user_id === userId)
+    : await fetchAllRows(
+      () => dbClient
+        .from('daily_entries')
+        .select('*')
+        .eq('user_id', userId)
+        .order('entry_date', { ascending: false }),
+      'Failed to load entries for backup'
+    );
 
   return {
     version: '1.0.0',
@@ -191,18 +161,20 @@ async function importUserData(userId, backupData) {
     await updateSettings(userId, backupData.settings);
   }
 
-  let savedRecords = records;
-  if (!isDemo && records.length > 0) {
-    const res = await safeDbQuery(async () => {
-      return dbClient
-        .from('daily_entries')
-        .upsert(records, { onConflict: 'user_id,entry_date' })
-        .select();
-    });
-    savedRecords = unwrapWriteResult(res, 'Failed to restore entries') || records;
+  if (!isDemo) {
+    if (records.length > 0) {
+      const res = await safeDbQuery(async () => {
+        return dbClient
+          .from('daily_entries')
+          .upsert(records, { onConflict: 'user_id,entry_date' })
+          .select('id');
+      });
+      unwrapWriteResult(res, 'Failed to restore entries');
+    }
+    return { importedCount: records.length };
   }
 
-  for (const record of savedRecords) {
+  for (const record of records) {
     const idx = inMemoryStore.entries.findIndex(
       e => e.user_id === userId && e.entry_date === record.entry_date
     );

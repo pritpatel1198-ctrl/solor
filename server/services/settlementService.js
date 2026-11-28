@@ -1,56 +1,30 @@
-const {
-  dbClient,
-  inMemoryStore,
-  isSupabaseAvailable,
-  reportSupabaseError,
-  safeDbQuery,
-  saveLocalStore
-} = require('../config/supabase');
+const { dbClient, inMemoryStore, isDemo, fetchAllRows } = require('../config/supabase');
+const settingsService = require('./settingsService');
 const { calculateMonthlySettlementSeries } = require('../utils/settlementCalculator');
 
+// Oldest first. A failed load throws (the app shows an error), never returns an empty list.
 async function getAllUserEntriesChronological(userId) {
-  const getFromLocal = () => {
+  if (isDemo) {
     return inMemoryStore.entries
       .filter(e => e.user_id === userId)
       .sort((a, b) => a.entry_date.localeCompare(b.entry_date));
-  };
-
-  if (!isSupabaseAvailable()) {
-    return getFromLocal();
   }
-
-  try {
-    const res = await safeDbQuery(async () => {
-      return dbClient
-        .from('daily_entries')
-        .select('*')
-        .eq('user_id', userId)
-        .order('entry_date', { ascending: true });
-    });
-
-    if (res.isOffline || res.error || !res.data) {
-      return getFromLocal();
-    }
-
-    if (res.data && res.data.length > 0) {
-      res.data.forEach(e => {
-        const idx = inMemoryStore.entries.findIndex(x => x.id === e.id);
-        if (idx >= 0) inMemoryStore.entries[idx] = e;
-        else inMemoryStore.entries.push(e);
-      });
-      saveLocalStore();
-    }
-
-    return res.data;
-  } catch (err) {
-    reportSupabaseError(err);
-    return getFromLocal();
-  }
+  return fetchAllRows(
+    () => dbClient
+      .from('daily_entries')
+      .select('*')
+      .eq('user_id', userId)
+      .order('entry_date', { ascending: true }),
+    'Failed to load entries'
+  );
 }
 
 async function getMonthlySettlementReport(userId, query = {}) {
   const { month, year, rate, buyingRate, sellingRate } = query;
-  const entries = await getAllUserEntriesChronological(userId);
+  const [entries, userSettings] = await Promise.all([
+    getAllUserEntriesChronological(userId),
+    settingsService.getSettings(userId)
+  ]);
 
   const buyRateParam = buyingRate ?? query.buying_rate;
   const sellRateParam = sellingRate ?? query.selling_rate;
@@ -70,7 +44,6 @@ async function getMonthlySettlementReport(userId, query = {}) {
     }
   }
 
-  const userSettings = inMemoryStore.settings[userId];
   const defaultBuy = parsedBuyRate ?? userSettings?.default_buying_rate ?? 2.25;
   const defaultSell = parsedSellRate ?? userSettings?.default_selling_rate ?? 2.25;
 

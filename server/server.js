@@ -18,9 +18,21 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Serve static frontend client files
+// API data must always be fresh: never let a browser, phone or CDN reuse an old response
+app.use('/api', (req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
+// Serve static frontend client files. Browsers revalidate on every load (so a new deploy shows
+// up at once); s-maxage lets Vercel's CDN answer those requests without starting the server.
+// Vercel clears its CDN cache on every deployment.
 const clientPath = path.join(__dirname, '../client');
-app.use(express.static(clientPath));
+app.use(express.static(clientPath, {
+  setHeaders(res) {
+    res.set('Cache-Control', 'public, max-age=0, must-revalidate, s-maxage=86400');
+  }
+}));
 
 // Public endpoints (registered before routers that require authentication)
 // Config endpoint exposing public Supabase config to client
@@ -61,6 +73,7 @@ app.get('*', (req, res) => {
   if (req.path.startsWith('/api')) {
     return res.status(404).json({ success: false, error: 'API Endpoint Not Found' });
   }
+  res.set('Cache-Control', 'public, max-age=0, must-revalidate, s-maxage=86400');
   res.sendFile(path.join(clientPath, 'index.html'));
 });
 

@@ -33,6 +33,32 @@ function localDateStr(date = new Date()) {
   return `${y}-${m}-${d}`;
 }
 
+/**
+ * Large libraries that only one screen needs are downloaded the first time they are used,
+ * not on every app start (html2pdf alone is ~900 KB).
+ */
+const LIBS = {
+  chart: 'https://cdn.jsdelivr.net/npm/chart.js@4.6.1',
+  html2pdf: 'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js'
+};
+const scriptLoads = {};
+function loadScript(src) {
+  if (!scriptLoads[src]) {
+    scriptLoads[src] = new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = src;
+      el.onload = resolve;
+      el.onerror = () => {
+        delete scriptLoads[src]; // allow a retry once the connection is back
+        el.remove();
+        reject(new Error(`Could not download ${src}`));
+      };
+      document.head.appendChild(el);
+    });
+  }
+  return scriptLoads[src];
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = CONFIG;
 }

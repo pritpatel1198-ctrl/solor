@@ -8,10 +8,10 @@ const LOCAL_STORE_FILE = path.join(DATA_DIR, 'local_store.json');
 
 const DEMO_USER_ID = '42d532a5-8e20-4bed-9122-6ee8381384c4';
 
-// In-Memory store (populated dynamically from database / local_store.json)
+// Demo mode database (no Supabase configured). With Supabase it stays empty.
 const inMemoryStore = {
   entries: [],
-  bills: [], // demo mode only; with Supabase, bills live in electricity_bills
+  bills: [],
   settings: {
     [DEMO_USER_ID]: {
       user_id: DEMO_USER_ID,
@@ -25,17 +25,23 @@ const inMemoryStore = {
   }
 };
 
+// Supabase setup
+let rawUrl = process.env.SUPABASE_URL || 'https://demo-solar.supabase.co';
+const supabaseUrl = rawUrl.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
+const supabaseKey = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_anon_key';
+const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || supabaseKey;
+
+const isDemo = !process.env.SUPABASE_URL || process.env.SUPABASE_URL.includes('demo-solar');
+
+// local_store.json is the database in demo mode only. With Supabase configured the server
+// keeps no copy of user data: a stale or empty copy (e.g. on a fresh Vercel instance) used
+// to be served instead of the real readings whenever one Supabase request failed.
 function loadLocalStoreFromFile() {
   try {
     if (fs.existsSync(LOCAL_STORE_FILE)) {
-      const raw = fs.readFileSync(LOCAL_STORE_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.entries)) {
-        inMemoryStore.entries = parsed.entries;
-      }
-      if (Array.isArray(parsed.bills)) {
-        inMemoryStore.bills = parsed.bills;
-      }
+      const parsed = JSON.parse(fs.readFileSync(LOCAL_STORE_FILE, 'utf-8'));
+      if (Array.isArray(parsed.entries)) inMemoryStore.entries = parsed.entries;
+      if (Array.isArray(parsed.bills)) inMemoryStore.bills = parsed.bills;
       if (parsed.settings && typeof parsed.settings === 'object') {
         inMemoryStore.settings = { ...inMemoryStore.settings, ...parsed.settings };
       }
@@ -46,6 +52,7 @@ function loadLocalStoreFromFile() {
 }
 
 function saveLocalStore() {
+  if (!isDemo) return;
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -56,30 +63,7 @@ function saveLocalStore() {
   }
 }
 
-function syncLocalCache(entries, settings) {
-  if (Array.isArray(entries) && entries.length > 0) {
-    inMemoryStore.entries = entries;
-  }
-  if (settings && typeof settings === 'object') {
-    if (settings.user_id) {
-      inMemoryStore.settings[settings.user_id] = settings;
-    } else {
-      inMemoryStore.settings = { ...inMemoryStore.settings, ...settings };
-    }
-  }
-  saveLocalStore();
-}
-
-// Initial load
-loadLocalStoreFromFile();
-
-// Supabase setup
-let rawUrl = process.env.SUPABASE_URL || 'https://demo-solar.supabase.co';
-const supabaseUrl = rawUrl.replace(/\/rest\/v1\/?$/, '').replace(/\/+$/, '');
-const supabaseKey = process.env.SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummy_anon_key';
-const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || supabaseKey;
-
-const isDemo = !process.env.SUPABASE_URL || process.env.SUPABASE_URL.includes('demo-solar');
+if (isDemo) loadLocalStoreFromFile();
 
 let supabase = null;
 let supabaseAdmin = null;
@@ -105,11 +89,6 @@ function createAuthClient() {
   });
 }
 
-// Circuit Breaker & Connection State
-let isSupabaseOnline = !isDemo && Boolean(dbClient);
-let isCircuitTripped = false;
-let nextProbeAllowedAt = 0;
-
 function isNetworkOrServerError(err) {
   if (!err) return false;
   const msg = (err.message || '').toLowerCase();
@@ -128,69 +107,20 @@ function isNetworkOrServerError(err) {
   );
 }
 
+// Every request goes to Supabase. There is no "offline mode" any more: one failed request
+// used to switch the server to its local copy for 45s+ (longer on Vercel, where the recovery
+// timer doesn't run between requests), so the app showed old or no data.
 function reportSupabaseError(error) {
-  if (isNetworkOrServerError(error)) {
-    if (isSupabaseOnline) {
-      isSupabaseOnline = false;
-      isCircuitTripped = true;
-      nextProbeAllowedAt = Date.now() + 45000; // backoff for 45 seconds
-      console.warn(`[Database] Supabase query failure (${error?.message || 'fetch failed'}). Serving seamlessly from local persistent storage.`);
-    }
-  }
-}
-
-async function probeSupabaseHealth() {
-  if (isDemo || !dbClient) return false;
-  try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/daily_entries?select=id&limit=1`, {
-      headers: {
-        apikey: serviceRoleKey || supabaseKey,
-        Authorization: `Bearer ${serviceRoleKey || supabaseKey}`
-      },
-      signal: AbortSignal.timeout(2500)
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-// Background recovery probe every 30 seconds if offline
-setInterval(async () => {
-  if (!isDemo && dbClient && (!isSupabaseOnline || isCircuitTripped)) {
-    if (Date.now() < nextProbeAllowedAt) return;
-    const ok = await probeSupabaseHealth();
-    if (ok) {
-      isSupabaseOnline = true;
-      isCircuitTripped = false;
-      console.log('[Database] Supabase cloud connection restored. Active synchronization resumed.');
-    } else {
-      nextProbeAllowedAt = Date.now() + 45000;
-    }
-  }
-}, 30000).unref();
-
-// Run initial probe on server startup non-blocking
-if (!isDemo && dbClient) {
-  probeSupabaseHealth().then(ok => {
-    isSupabaseOnline = ok;
-    if (ok) {
-      console.log('[Database] Supabase cloud PostgreSQL connected and operational.');
-    } else {
-      console.log('[Database] Supabase cloud instance is currently unreachable. Operating in local persistent store mode.');
-    }
-  }).catch(() => {
-    isSupabaseOnline = false;
-  });
+  console.warn('[Database] Supabase request failed:', error?.message || error);
 }
 
 function isSupabaseAvailable() {
-  if (isDemo || !dbClient) return false;
-  return isSupabaseOnline;
+  return !isDemo && Boolean(dbClient);
 }
 
 /**
- * Execute a database query with automatic 1-shot retry for transient network glitches
+ * Execute a database query with one quick retry for transient network glitches.
+ * `isOffline: true` means Supabase could not be reached (the caller reports it, never hides it).
  */
 async function safeDbQuery(queryFn) {
   if (!isSupabaseAvailable()) {
@@ -200,7 +130,6 @@ async function safeDbQuery(queryFn) {
   try {
     const result = await queryFn();
     if (result && result.error && isNetworkOrServerError(result.error)) {
-      // 1 quick retry after 350ms in case of cold-start or temporary socket disconnect
       await new Promise(r => setTimeout(r, 350));
       const retryResult = await queryFn();
       if (retryResult && retryResult.error && isNetworkOrServerError(retryResult.error)) {
@@ -212,11 +141,9 @@ async function safeDbQuery(queryFn) {
     return result;
   } catch (err) {
     if (isNetworkOrServerError(err)) {
-      // 1 quick retry
       try {
         await new Promise(r => setTimeout(r, 350));
-        const retryResult = await queryFn();
-        return retryResult;
+        return await queryFn();
       } catch (retryErr) {
         reportSupabaseError(retryErr);
         return { data: null, error: retryErr, isOffline: true };
@@ -238,6 +165,26 @@ class HttpError extends Error {
 
 function dbUnavailableError() {
   return new HttpError(503, 'Database is temporarily unavailable. Your change was NOT saved, please try again.');
+}
+
+function dbReadError() {
+  return new HttpError(503, 'Could not load your data right now. Please check your connection and try again.');
+}
+
+/**
+ * Every row of a query, page by page (Supabase returns at most 1000 rows per request).
+ * Throws an HttpError instead of returning partial or empty data.
+ */
+async function fetchAllRows(buildQuery, action = 'Failed to load data') {
+  const PAGE = 1000;
+  const rows = [];
+  for (let from = 0; ; from += PAGE) {
+    const res = await safeDbQuery(() => buildQuery().range(from, from + PAGE - 1));
+    if (res.isOffline) throw dbReadError();
+    if (res.error) throw new HttpError(500, `${action}: ${res.error.message}`);
+    rows.push(...(res.data || []));
+    if (!res.data || res.data.length < PAGE) return rows;
+  }
 }
 
 /**
@@ -264,6 +211,8 @@ module.exports = {
   createAuthClient,
   HttpError,
   dbUnavailableError,
+  dbReadError,
+  fetchAllRows,
   assertWritableDb,
   unwrapWriteResult,
   isNetworkOrServerError,
@@ -274,9 +223,7 @@ module.exports = {
   DEMO_USER_ID,
   inMemoryStore,
   saveLocalStore,
-  syncLocalCache,
   isSupabaseAvailable,
   reportSupabaseError,
-  safeDbQuery,
-  probeSupabaseHealth
+  safeDbQuery
 };

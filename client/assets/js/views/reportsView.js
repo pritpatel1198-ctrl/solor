@@ -463,7 +463,15 @@ const ReportsView = {
     `;
   },
 
-  renderChart(grouped, curr) {
+  async renderChart(grouped, curr) {
+    if (!window.Chart) {
+      try {
+        await loadScript(LIBS.chart);
+      } catch (err) {
+        console.warn('Chart library could not be loaded:', err.message);
+        return;
+      }
+    }
     const canvas = document.getElementById('reportChart');
     if (!canvas) return;
 

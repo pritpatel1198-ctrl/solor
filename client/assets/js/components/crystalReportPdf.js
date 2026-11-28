@@ -404,7 +404,11 @@ const CrystalReportPdf = {
    */
   async exportPdf(reportData, userEmail, currency = '₹') {
     if (!window.html2pdf) {
-      throw new Error('html2pdf library is not loaded. Please ensure internet connectivity or use print preview.');
+      try {
+        await loadScript(LIBS.html2pdf);
+      } catch (err) {
+        throw new Error('Could not download the PDF tool. Check your internet connection or use print preview.');
+      }
     }
 
     const bounds = reportData.date_bounds || {};

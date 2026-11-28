@@ -7,7 +7,7 @@ async function getSettlementReport(req, res) {
     const report = await settlementService.getMonthlySettlementReport(req.user.id, req.query);
     res.json({ success: true, data: report });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 
@@ -44,7 +44,7 @@ async function getSettlementHtml(req, res) {
       }
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 

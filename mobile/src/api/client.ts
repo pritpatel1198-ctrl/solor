@@ -95,6 +95,8 @@ const refreshAuth = (): Promise<RenewalResult> => {
 
 export const getAuthToken = () => authToken;
 
+const REQUEST_TIMEOUT_MS = 20000;
+
 interface RequestOptions extends RequestInit {
   params?: Record<string, string | number | boolean | undefined>;
 }
@@ -134,11 +136,24 @@ async function request<T>(endpoint: string, options: RequestOptions = {}, isRetr
     headers['Authorization'] = `Bearer ${sentToken}`;
   }
 
+  // A stalled connection must end in an error with a retry, not an endless spinner
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers,
-    });
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        ...options,
+        headers,
+        signal: options.signal ?? controller.signal,
+      });
+    } catch (fetchErr: any) {
+      if (controller.signal.aborted) {
+        throw new Error('The server took too long to answer. Check your connection and try again.');
+      }
+      throw fetchErr;
+    }
 
     let json: any;
     try {
@@ -167,6 +182,8 @@ async function request<T>(endpoint: string, options: RequestOptions = {}, isRetr
   } catch (err: any) {
     console.warn(`[API] Error on ${endpoint}:`, err.message);
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

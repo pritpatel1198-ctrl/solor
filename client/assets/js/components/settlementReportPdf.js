@@ -300,7 +300,11 @@ const SettlementReportPdf = {
 
   async exportPdf(settlementData, userEmail, currency = '₹', monthName = 'Month', year = 2026) {
     if (!window.html2pdf) {
-      throw new Error('html2pdf library is not available. Please use Print Preview.');
+      try {
+        await loadScript(LIBS.html2pdf);
+      } catch (err) {
+        throw new Error('Could not download the PDF tool. Check your internet connection or use Print Preview.');
+      }
     }
 
     const summary = settlementData.summary || {};

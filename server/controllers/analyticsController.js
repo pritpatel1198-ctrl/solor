@@ -6,7 +6,7 @@ async function getDashboard(req, res) {
     const summary = await analyticsService.getDashboardSummary(req.user.id);
     res.json({ success: true, data: summary });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 
@@ -34,7 +34,7 @@ async function getReports(req, res) {
 
     res.json({ success: true, data: reportData });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 
@@ -79,7 +79,7 @@ async function getReportHtml(req, res) {
       }
     });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    res.status(err.status || 500).json({ success: false, error: err.message });
   }
 }
 
